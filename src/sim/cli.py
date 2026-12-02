@@ -51,15 +51,15 @@ def ssh_config(record, info, login_host="SIM_LOGIN_HOST"):
     if mode == "simple":
         if not re.fullmatch(r"[A-Za-z0-9._@-]+", login_host) or login_host.startswith("-"):
             raise ValueError("Invalid login SSH host.")
-        name = "sim-" + record["profile"]
-        cluster = f" --clusters={shlex.quote(record['cluster'])}" if record.get("cluster") else ""
-        query = (f"set -- $(squeue{cluster} --me --name={shlex.quote(name)} --states=R "
-                 "--noheader --format='%%N %%k'); "
-                 '[ "$#" -eq 2 ] && exec nc "$1" "$2"')
+        profile = record["profile"]
+        cluster = record.get("cluster", "")
+        if not core.NAME.fullmatch(profile) or profile in (".", "..") or (cluster and not core.NAME.fullmatch(cluster)):
+            raise ValueError("Invalid profile or cluster name for SSH configuration.")
+        cluster_arg = f" --cluster {cluster}" if cluster else ""
         return (f"# Replace SIM_LOGIN_HOST with your local SSH login host alias if needed.\n"
                 "Host sim\n    HostName sim\n"
                 f"    User {user}\n    HostKeyAlias sim-simple-{login_host}\n"
-                f"    ProxyCommand ssh -T {login_host} {shlex.quote(query)}")
+                f"    ProxyCommand ssh -T {login_host} sim proxy {profile}{cluster_arg}")
     if mode != "secure":
         raise RuntimeError("SSH is not enabled for this profile.")
     _, ssh = core.container_info(record)
@@ -70,6 +70,23 @@ def ssh_config(record, info, login_host="SIM_LOGIN_HOST"):
             f"    Port {ssh['port']}\n    User {user}\n"
             f"    HostKeyAlias {ssh['host_key_alias']}\n"
             f"    ProxyCommand ssh -W %h:%p {user}@{host}")
+
+
+def proxy(profile, cluster):
+    if not core.NAME.fullmatch(profile) or profile in (".", "..") or (cluster and not core.NAME.fullmatch(cluster)):
+        raise ValueError("Invalid profile or cluster name.")
+    args = ["squeue"]
+    if cluster:
+        args += ["--clusters", cluster]
+    output = core.command([*args, "--me", f"--name=sim-{profile}", "--states=R",
+                           "--noheader", "--format=%N %k"])
+    lines = output.splitlines()
+    fields = lines[0].split() if len(lines) == 1 else []
+    if (len(fields) != 2 or not re.fullmatch(r"[A-Za-z0-9._-]+", fields[0])
+            or fields[0].startswith("-") or not fields[1].isascii() or not fields[1].isdigit()
+            or not 1 <= int(fields[1]) <= 65535):
+        raise RuntimeError("Expected one running job with a valid Simple SSH node and port.")
+    os.execvp("nc", ["nc", *fields])
 
 
 def display(record, info):
@@ -87,7 +104,7 @@ def display(record, info):
                   f"Slurm shell: srun{cluster} --jobid={info['job_id']} --overlap --pty bash -l",
                   f"SSH: ssh -X {target}",
                   f"Tunnel: ssh -L 8080:127.0.0.1:8080 {target}",
-                  f"VS Code: code --remote {shlex.quote('ssh-remote+' + host)} {shlex.quote(info['directory'])}"]
+                  f"Direct-node VS Code: code --remote {shlex.quote('ssh-remote+' + host)} {shlex.quote(info['directory'])}"]
         instance, ssh = core.container_info(record)
         if instance:
             module = record["config"]["apptainer_module"]
@@ -138,6 +155,9 @@ def parser():
         subs.add_parser(name)
     ssh = subs.add_parser("ssh-config")
     ssh.add_argument("--login", default="SIM_LOGIN_HOST", help="Local SSH login host alias (Simple SSH)")
+    proxy_parser = subs.add_parser("proxy", help="Proxy a Simple SSH connection from the login node")
+    proxy_parser.add_argument("profile")
+    proxy_parser.add_argument("--cluster", default="")
     api = subs.add_parser("api", help="Machine-readable JSON API")
     api.add_argument("--timeout", type=float, default=15)
     api_sub = api.add_subparsers(dest="api_action", required=True)
@@ -201,6 +221,8 @@ def main(argv=None):
             if not record:
                 raise RuntimeError("No active workbench.")
             print(ssh_config(record, info, args.login))
+        elif args.action == "proxy":
+            proxy(args.profile, args.cluster)
         else:
             p.print_help()
     except (RuntimeError, ValueError, OSError, json.JSONDecodeError) as exc:

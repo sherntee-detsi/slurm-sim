@@ -155,23 +155,42 @@ class SimTests(unittest.TestCase):
         nc = bin_dir / "nc"
         nc.write_text('#!/bin/sh\nprintf "%s:%s\\n" "$1" "$2"\n')
         nc.chmod(0o700)
+        sim = bin_dir / "sim"
+        sim.write_text(f'#!/bin/sh\nexec {shlex.quote(os.sys.executable)} -m sim.cli "$@"\n')
+        sim.chmod(0o700)
+        ssh = bin_dir / "ssh"
+        ssh.write_text('#!/bin/sh\nshift 2\nexec sh -c "$*"\n')
+        ssh.chmod(0o700)
         with mock.patch("sim.cli.getpass.getuser", return_value="testuser"):
             config = cli.ssh_config(record, info, "cluster")
             with self.assertRaisesRegex(ValueError, "login SSH host"):
                 cli.ssh_config(record, info, "-oBadOption")
         proxy = config.split("    ProxyCommand ", 1)[1]
-        command = shlex.split(proxy)[-1].replace("%%", "%")
+        self.assertEqual(proxy, "ssh -T cluster sim proxy default")
         env = os.environ.copy()
         env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
         for output, expected in (("node01 12345", "node01:12345"),
                                  ("node02 23456", "node02:23456")):
             env["QUEUE_OUTPUT"] = output
-            proc = subprocess.run(["sh", "-c", command], env=env, text=True, capture_output=True)
+            proc = subprocess.run(["sh", "-c", proxy], env=env, text=True, capture_output=True)
             self.assertEqual(proc.returncode, 0)
             self.assertEqual(proc.stdout.strip(), expected)
         env["QUEUE_OUTPUT"] = "node01 12345\nnode02 23456"
-        proc = subprocess.run(["sh", "-c", command], env=env, text=True, capture_output=True)
+        proc = subprocess.run(["sh", "-c", proxy], env=env, text=True, capture_output=True)
         self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Expected one running job", proc.stderr)
+        for output in ("node01 (null)", "-bad 1234", "node01 65536", ""):
+            env["QUEUE_OUTPUT"] = output
+            proc = subprocess.run(["sh", "-c", proxy], env=env, text=True, capture_output=True)
+            self.assertNotEqual(proc.returncode, 0)
+        with mock.patch.object(core, "command", return_value="node01 12345") as queue_command:
+            with mock.patch("sim.cli.os.execvp") as execute:
+                cli.proxy("default", "federation")
+        queue_command.assert_called_once_with(["squeue", "--clusters", "federation", "--me",
+                                              "--name=sim-default", "--states=R",
+                                              "--noheader", "--format=%N %k"])
+        execute.assert_called_once_with("nc", ["nc", "node01", "12345"])
 
     def test_simple_ssh_batch_lifecycle(self):
         bin_dir = Path(self.tmp.name) / "bin"

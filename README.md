@@ -93,7 +93,8 @@ to the compute node, not the container.
 On the cluster, create the RSA host key with `ssh-keygen -t rsa -f ~/.ssh/id_rsa`
 if it does not already exist. Install your local public key in the cluster
 account's `~/.ssh/authorized_keys` using your site's approved procedure. The
-login node needs `nc`, and compute nodes need Python 3 and `/usr/sbin/sshd`.
+login node needs `nc` and `sim` on the PATH for non-interactive SSH commands;
+compute nodes need Python 3 and `/usr/sbin/sshd`.
 Set up a local SSH login host alias, enable `simple` in the profile, start the
 job, and run:
 
@@ -107,6 +108,11 @@ its port from Slurm, so the block can be reused for subsequent jobs using that
 profile. It refuses to connect if multiple matching jobs exist. Verify the host
 key on first connection against `ssh-keygen -lf ~/.ssh/id_rsa.pub` on the
 cluster. Connect to `sim` with SSH or VS Code Remote-SSH.
+Check the login-node PATH from your computer with
+`ssh YOUR_LOGIN_ALIAS sim --version`; if it fails, configure your login shell
+to put the sim executable on PATH for non-interactive SSH commands too.
+The monitor's `Direct-node VS Code` command instead uses the compute-node
+hostname as an SSH target and requires separate direct-node SSH configuration.
 
 **Simple SSH listens on all compute-node interfaces and uses sshd's default
 settings**, not sim's restricted Secure SSH configuration. Authentication,
