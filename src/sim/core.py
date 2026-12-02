@@ -13,7 +13,7 @@ from importlib.resources import files
 DEFAULTS = {
     "partition": "", "account": "", "cpus": "8", "memory": "32G",
     "time": "8:00:00", "gpus": "", "image": "", "flags": "",
-    "container_ssh": False, "apptainer_module": "",
+    "container_ssh": False, "ssh_mode": "off", "apptainer_module": "",
 }
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 JOB_ID = re.compile(r"[0-9]+\Z")
@@ -71,6 +71,8 @@ def validate(config):
     if unknown:
         raise ValueError("Unknown profile fields: " + ", ".join(sorted(unknown)))
     result = DEFAULTS | config
+    if "ssh_mode" not in config and config.get("container_ssh") is True:
+        result["ssh_mode"] = "secure"
     for key in DEFAULTS:
         if key == "container_ssh":
             if not isinstance(result[key], bool):
@@ -86,6 +88,9 @@ def validate(config):
         raise ValueError("cpus must be a positive integer.")
     if not result["memory"] or not result["time"]:
         raise ValueError("memory and time are required.")
+    if result["ssh_mode"] not in ("off", "simple", "secure"):
+        raise ValueError("ssh_mode must be off, simple, or secure.")
+    result["container_ssh"] = result["ssh_mode"] == "secure"
     if result["container_ssh"] and not result["image"]:
         raise ValueError("Container SSH requires an image.")
     try:
@@ -204,11 +209,12 @@ def current():
 
 
 def script(config, ready_dir):
-    source = (files("sim") / "data" / "sshd.py").read_text() if config["container_ssh"] else ""
+    mode = ssh_mode(config)
+    source = (files("sim") / "data" / "sshd.py").read_text() if mode == "secure" else ""
     values = {
         "IMAGE": config["image"], "APPTAINER_MODULE": config["apptainer_module"],
         "READY_DIR": str(ready_dir), "KEY_DIR": str(directory("ssh")),
-        "SSH_ENABLED": "1" if config["container_ssh"] else "0",
+        "SSH_MODE": mode,
     }
     lines = ["#!/bin/bash"]
     lines.extend(f"{key}={shlex.quote(value)}" for key, value in values.items())
@@ -216,6 +222,10 @@ def script(config, ready_dir):
     lines.append("SSH_SOURCE=" + shlex.quote(source))
     lines.append((files("sim") / "data" / "idle.sh").read_text())
     return "\n".join(lines)
+
+
+def ssh_mode(config):
+    return config.get("ssh_mode", "secure" if config.get("container_ssh") else "off")
 
 
 def start(name):

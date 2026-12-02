@@ -27,35 +27,44 @@ def edit_profile(name):
         "partition": "Partition (empty uses Slurm default)", "account": "Account",
         "cpus": "CPUs", "memory": "Memory", "time": "Walltime",
         "gpus": "GPUs (optional Slurm --gpus value)", "image": "Apptainer image",
-        "flags": "Apptainer flags", "container_ssh": "Enable container SSH (yes/no)",
+        "flags": "Apptainer flags", "ssh_mode": "SSH mode (off/simple/secure)",
         "apptainer_module": "Apptainer module (optional)",
     }
     for key, label in labels.items():
         old = config[key]
-        display = ("yes" if old else "no") if key == "container_ssh" else old
-        value = input(f"{label} [{display}]: ").strip()
+        value = input(f"{label} [{old}]: ").strip()
         if not value:
             continue
-        if key == "container_ssh":
-            if value.lower() not in ("yes", "y", "no", "n"):
-                raise ValueError("Container SSH must be yes or no.")
-            config[key] = value.lower() in ("yes", "y")
-        else:
-            config[key] = "" if value == "-" else value
+        config[key] = "" if value == "-" else value
     config = core.validate(config)
     core.write_json(path, config)
     print(f"Saved {path}")
 
 
-def ssh_config(record, info):
+def ssh_config(record, info, login_host="SIM_LOGIN_HOST"):
     if not info or info["state"] != "RUNNING":
         raise RuntimeError("Workbench is not running.")
-    _, ssh = core.container_info(record)
-    if not ssh:
-        raise RuntimeError("Container SSH is not ready or is not enabled.")
+    mode = core.ssh_mode(record["config"])
     user, host = getpass.getuser(), info["hostname"]
     if not re.fullmatch(r"[A-Za-z0-9._-]+", user) or not re.fullmatch(r"[A-Za-z0-9._-]+", host):
         raise RuntimeError("Invalid user or compute hostname for SSH configuration.")
+    if mode == "simple":
+        if not re.fullmatch(r"[A-Za-z0-9._@-]+", login_host) or login_host.startswith("-"):
+            raise ValueError("Invalid login SSH host.")
+        name = "sim-" + record["profile"]
+        cluster = f" --clusters={shlex.quote(record['cluster'])}" if record.get("cluster") else ""
+        query = (f"set -- $(squeue{cluster} --me --name={shlex.quote(name)} --states=R "
+                 "--noheader --format='%%N %%k'); "
+                 '[ "$#" -eq 2 ] && exec nc "$1" "$2"')
+        return (f"# Replace SIM_LOGIN_HOST with your local SSH login host alias if needed.\n"
+                "Host sim\n    HostName sim\n"
+                f"    User {user}\n    HostKeyAlias sim-simple-{login_host}\n"
+                f"    ProxyCommand ssh -T {login_host} {shlex.quote(query)}")
+    if mode != "secure":
+        raise RuntimeError("SSH is not enabled for this profile.")
+    _, ssh = core.container_info(record)
+    if not ssh:
+        raise RuntimeError("Container SSH is not ready or is not enabled.")
     return (f"# Verify the container host key: {ssh['fingerprint']}\n"
             "Host sim\n    HostName 127.0.0.1\n"
             f"    Port {ssh['port']}\n    User {user}\n"
@@ -87,7 +96,9 @@ def display(record, info):
             remote = prefix + f"apptainer shell {join}{shlex.quote('instance://' + instance)}"
             lines.append(f"Container shell: ssh -t {target} {shlex.quote(remote)}")
         if ssh:
-            lines.append("Container VS Code SSH: sim ssh-config")
+            lines.append("Secure SSH / container VS Code: sim ssh-config")
+        elif core.ssh_mode(record["config"]) == "simple":
+            lines.append("Simple SSH / VS Code: sim ssh-config --login LOGIN_HOST")
     elif info["reason"]:
         lines.append(f"Reason: {info['reason']}")
     used = info["used"]
@@ -123,8 +134,10 @@ def parser():
     for name in ("profile", "start"):
         sub = subs.add_parser(name, help=f"{'Edit' if name == 'profile' else 'Start'} a profile")
         sub.add_argument("profile", nargs="?", default="default")
-    for name in ("monitor", "list", "end", "stop", "ssh-config"):
+    for name in ("monitor", "list", "end", "stop"):
         subs.add_parser(name)
+    ssh = subs.add_parser("ssh-config")
+    ssh.add_argument("--login", default="SIM_LOGIN_HOST", help="Local SSH login host alias (Simple SSH)")
     api = subs.add_parser("api", help="Machine-readable JSON API")
     api.add_argument("--timeout", type=float, default=15)
     api_sub = api.add_subparsers(dest="api_action", required=True)
@@ -187,7 +200,7 @@ def main(argv=None):
             record, info = core.current()
             if not record:
                 raise RuntimeError("No active workbench.")
-            print(ssh_config(record, info))
+            print(ssh_config(record, info, args.login))
         else:
             p.print_help()
     except (RuntimeError, ValueError, OSError, json.JSONDecodeError) as exc:

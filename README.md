@@ -43,7 +43,7 @@ PYTHONPATH=src python -m sim.cli
 Run `sim profile` (or `sim profile NAME`) on the login node to create or edit a
 profile. Enter the partition and account required by your site; leaving them
 empty uses Slurm's defaults. CPU, memory, walltime, GPU request, Apptainer
-image, flags, and module are configurable. Press Enter to retain a value or
+image, flags, module, and SSH mode are configurable. Press Enter to retain a value or
 `-` to clear it. Profiles are JSON files in `~/.sim/profiles/` and can also be
 edited directly.
 
@@ -77,11 +77,49 @@ made.
 
 ## 4. Connect with SSH or VS Code
 
-The compute node must be reachable over SSH for the connection commands to
-work. First configure local SSH access to the compute node through your
-cluster login node, typically using `ProxyJump`. For container access, enable
-container SSH in a profile with an image, start the job, and wait for it to
-become ready.
+Choose `off`, `simple`, or `secure` for SSH mode in the profile. Existing
+profiles with `container_ssh: true` continue to use Secure SSH. When editing
+JSON directly, set `ssh_mode`; it takes precedence over the legacy
+`container_ssh` field.
+
+### Simple SSH (compute node)
+
+Simple SSH follows the [VS-Code-on-SLURM-cluster tunnel script](https://github.com/GabrielTellez/VS-Code-on-SLURM-cluster/blob/main/tunnel_nodex_12.sh):
+the job starts `/usr/sbin/sshd -D` on an ephemeral port with `/dev/null` as its
+configuration and `~/.ssh/id_rsa` as its host key, and records the port in
+the Slurm job comment. An image is not required; if present, SSH still connects
+to the compute node, not the container.
+
+On the cluster, create the RSA host key with `ssh-keygen -t rsa -f ~/.ssh/id_rsa`
+if it does not already exist. Install your local public key in the cluster
+account's `~/.ssh/authorized_keys` using your site's approved procedure. The
+login node needs `nc`, and compute nodes need Python 3 and `/usr/sbin/sshd`.
+Set up a local SSH login host alias, enable `simple` in the profile, start the
+job, and run:
+
+```sh
+sim ssh-config --login YOUR_LOGIN_ALIAS
+```
+
+Copy the printed `Host sim` block into your **local** SSH configuration before
+any general `Host *` rule. The proxy finds the running job by profile name and
+its port from Slurm, so the block can be reused for subsequent jobs using that
+profile. It refuses to connect if multiple matching jobs exist. Verify the host
+key on first connection against `ssh-keygen -lf ~/.ssh/id_rsa.pub` on the
+cluster. Connect to `sim` with SSH or VS Code Remote-SSH.
+
+**Simple SSH listens on all compute-node interfaces and uses sshd's default
+settings**, not sim's restricted Secure SSH configuration. Authentication,
+PAM, forwarding, and other policies depend on those defaults; the port is
+reachable by others who can reach the node. Confirm this method is permitted
+and works with your site's SSH and Slurm policies before enabling it. The
+port selection has a small race between finding and binding the port.
+
+### Secure SSH (container)
+
+For Secure SSH, configure local SSH access to the compute node through your
+cluster login node, typically using `ProxyJump`. Enable `secure` in a profile
+with an image, start the job, and wait for it to become ready.
 
 On the login node, run:
 

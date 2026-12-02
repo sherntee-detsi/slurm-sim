@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 import time
@@ -118,6 +119,7 @@ class SimTests(unittest.TestCase):
     def test_ssh_metadata_and_config(self):
         with mock.patch.object(core, "command", return_value="42"):
             record = core.start("default")
+        record["config"] = core.validate({"image": "example.sif", "ssh_mode": "secure"})
         directory = Path(record["ready_dir"])
         (directory / "sim-42").write_text("42\n")
         metadata = {"job_id": "42", "port": 12345, "fingerprint": "SHA256:" + "a" * 43,
@@ -132,6 +134,76 @@ class SimTests(unittest.TestCase):
         (directory / "sim-42.ssh.json").write_text(json.dumps(metadata))
         with self.assertRaisesRegex(RuntimeError, "not ready"):
             cli.ssh_config(record, info)
+
+    def test_ssh_modes_and_legacy_profiles(self):
+        self.assertEqual(core.validate({"image": "x", "container_ssh": True})["ssh_mode"], "secure")
+        self.assertEqual(core.ssh_mode({"container_ssh": True}), "secure")
+        self.assertFalse(core.validate({"ssh_mode": "simple", "container_ssh": True})["container_ssh"])
+        with self.assertRaisesRegex(ValueError, "ssh_mode"):
+            core.validate({"ssh_mode": "invalid"})
+        with self.assertRaisesRegex(ValueError, "requires an image"):
+            core.validate({"ssh_mode": "secure"})
+
+    def test_simple_ssh_config_discovers_current_job(self):
+        record = {"profile": "default", "config": {"ssh_mode": "simple"}}
+        info = {"state": "RUNNING", "hostname": "node01"}
+        bin_dir = Path(self.tmp.name) / "bin"
+        bin_dir.mkdir()
+        queue = bin_dir / "squeue"
+        queue.write_text('#!/bin/sh\nprintf "%s\\n" "$QUEUE_OUTPUT"\n')
+        queue.chmod(0o700)
+        nc = bin_dir / "nc"
+        nc.write_text('#!/bin/sh\nprintf "%s:%s\\n" "$1" "$2"\n')
+        nc.chmod(0o700)
+        with mock.patch("sim.cli.getpass.getuser", return_value="testuser"):
+            config = cli.ssh_config(record, info, "cluster")
+            with self.assertRaisesRegex(ValueError, "login SSH host"):
+                cli.ssh_config(record, info, "-oBadOption")
+        proxy = config.split("    ProxyCommand ", 1)[1]
+        command = shlex.split(proxy)[-1].replace("%%", "%")
+        env = os.environ.copy()
+        env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
+        for output, expected in (("node01 12345", "node01:12345"),
+                                 ("node02 23456", "node02:23456")):
+            env["QUEUE_OUTPUT"] = output
+            proc = subprocess.run(["sh", "-c", command], env=env, text=True, capture_output=True)
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(proc.stdout.strip(), expected)
+        env["QUEUE_OUTPUT"] = "node01 12345\nnode02 23456"
+        proc = subprocess.run(["sh", "-c", command], env=env, text=True, capture_output=True)
+        self.assertNotEqual(proc.returncode, 0)
+
+    def test_simple_ssh_batch_lifecycle(self):
+        bin_dir = Path(self.tmp.name) / "bin"
+        bin_dir.mkdir()
+        log = Path(self.tmp.name) / "simple.log"
+        control = bin_dir / "scontrol"
+        control.write_text('#!/bin/sh\nprintf "scontrol %s\\n" "$*" >> "$TEST_LOG"\n')
+        control.chmod(0o700)
+        sshd = bin_dir / "sshd"
+        sshd.write_text('#!/bin/sh\nprintf "sshd %s\\n" "$*" >> "$TEST_LOG"\nexec sleep 300\n')
+        sshd.chmod(0o700)
+        batch = core.script(core.validate({"ssh_mode": "simple"}), core.directory("instances"))
+        batch = batch.replace("/usr/sbin/sshd", shlex.quote(str(sshd)))
+        env = os.environ.copy()
+        env.update(PATH=str(bin_dir) + os.pathsep + env["PATH"], SLURM_JOB_ID="123",
+                   TEST_LOG=str(log), HOME=self.tmp.name)
+        proc = subprocess.Popen(["bash"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE, text=True, env=env)
+        try:
+            proc.stdin.write(batch)
+            proc.stdin.close()
+            deadline = time.monotonic() + 5
+            while (not log.exists() or "sshd " not in log.read_text()) and proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertIsNone(proc.poll())
+            output = log.read_text()
+            self.assertRegex(output, r"scontrol update JobId=123 Comment=\d+")
+            self.assertRegex(output, r"sshd -D -p \d+ -f /dev/null -h .*?/.ssh/id_rsa")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+            proc.stderr.close()
 
     def test_missing_accounting_and_api(self):
         self.assertEqual(core.seconds("2-01:02:03"), 176523)

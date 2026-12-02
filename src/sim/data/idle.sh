@@ -32,7 +32,7 @@ if [ -n "$IMAGE" ]; then
         module load "$APPTAINER_MODULE" || exit $?
     fi
     START_FLAGS=("${FLAGS[@]}")
-    if [ "$SSH_ENABLED" = 1 ]; then
+    if [ "$SSH_MODE" = secure ]; then
         SSH_RUNTIME="$READY_DIR/.$INSTANCE_NAME.ssh"
         (umask 077; mkdir -p -- "$SSH_RUNTIME" &&
             printf '%s\n' "$SSH_SOURCE" > "$SSH_RUNTIME/sshd.py") || exit $?
@@ -41,7 +41,7 @@ if [ -n "$IMAGE" ]; then
     apptainer instance start "${START_FLAGS[@]}" "$IMAGE" "$INSTANCE_NAME" || exit $?
     INSTANCE_STARTED=1
     (umask 077; printf '%s\n' "$SLURM_JOB_ID" > "$READY_FILE") || exit $?
-    if [ "$SSH_ENABLED" = 1 ]; then
+    if [ "$SSH_MODE" = secure ]; then
         rm -f -- "$SSH_READY_FILE"
         JOIN_FLAGS=()
         if ! apptainer exec "instance://$INSTANCE_NAME" /usr/bin/python3 -c pass >/dev/null 2>&1; then
@@ -67,9 +67,18 @@ if [ -n "$IMAGE" ]; then
     fi
 fi
 
+if [ "$SSH_MODE" = simple ]; then
+    : "${SLURM_JOB_ID:?SLURM_JOB_ID is not set}"
+    PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("", 0)); print(s.getsockname()[1]); s.close()') || exit $?
+    scontrol update JobId="$SLURM_JOB_ID" Comment="$PORT" || exit $?
+    echo "Starting Simple SSH on port $PORT"
+    /usr/sbin/sshd -D -p "$PORT" -f /dev/null -h "$HOME/.ssh/id_rsa" &
+    SSH_PID=$!
+fi
+
 while true; do
     if [ -n "${SSH_PID:-}" ] && ! kill -0 "$SSH_PID" 2>/dev/null; then
-        echo "Container SSH exited unexpectedly." >&2
+        echo "SSH server exited unexpectedly." >&2
         exit 1
     fi
     sleep 30 &
